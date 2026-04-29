@@ -15,6 +15,7 @@ import math
 from collections import defaultdict
 import sys
 import argparse
+from sklearn.metrics import adjusted_rand_score
 
 np.random.seed(2025)
 random.seed(2025)
@@ -37,9 +38,9 @@ def initialize_community1(G, K):
     return community
 
 parser = argparse.ArgumentParser(description="Command-line arguments.")
-parser.add_argument('-V', '--groups', type=int, default=10, help='Number of regions')
-parser.add_argument('-K', '--classes', type=int, default=2, help='Number of classes')
-parser.add_argument('-structure', '--test_num', type=int, default=2, help='Test number')
+parser.add_argument('-G', '--groups', type=int, default=10, help='Number of regions')
+parser.add_argument('-K', '--classes', type=int, default=3, help='Number of classes')
+parser.add_argument('-test_num', '--test_num', type=int, default=1, help='Test number')
 args = parser.parse_args()
 G = args.groups
 K = args.classes
@@ -49,8 +50,7 @@ group_num = K
 community = initialize_community1(G, K)
 rho = np.random.rand(G+2) * 0.5
 
-
-result_dir = f"./{G}_result/{G}_{K}_{test_num}_result"
+result_dir = f"./dir_distribution_super/{G}_result/{G}_{K}_{test_num}_result"
 os.makedirs(result_dir, exist_ok=True)
 log_path = os.path.join(result_dir, 'output.log')
 class Tee:
@@ -124,29 +124,52 @@ def restaurant(arr, pass_element):
 
 
 def get_invmatrix(com_arr, rho_arr):
-    #array = np.zeros((4005, 4005))
-    array = np.zeros((edge, edge))
-    for i in range(edge):
-        for j in range(i, edge):
-            #print(i,j,I[i],I[j],com_arr[I[i]],com_arr[I[j]])
-            if com_arr[I[i]] == com_arr[J[i]] and com_arr[I[j]] == com_arr[J[j]] and com_arr[I[i]] == com_arr[I[j]]:
-                array[i, j] = math.exp(-rho_arr[com_arr[I[i]]])
-                array[j, i] = math.exp(-rho_arr[com_arr[I[i]]])
-            else:
-                array[i, j] = 0
-                array[j, i] = 0
+    comm_i = com_arr[I]
+    comm_j = com_arr[J]
 
-    identity_matrix = np.eye(edge) * lambda_value
-    array = array + identity_matrix
+    is_intra = (comm_i == comm_j)
 
-    return cp.array(array)
+    edge_comms = comm_i
+
+    mat = np.zeros((edge, edge), dtype=float)
+
+    active_comms = np.unique(edge_comms[is_intra])
+
+    for k in active_comms:
+        indices = np.where((edge_comms == k) & is_intra)[0]
+
+        if len(indices) > 0:
+            val = math.exp(-rho_arr[k])
+
+            mat[np.ix_(indices, indices)] = val
+
+    mat[np.diag_indices_from(mat)] += lambda_value
+
+    return mat 
 
 
 def get_likehood(com_arr, rho_arr):
+    import scipy.linalg as la
+
     matrix = get_invmatrix(com_arr, rho_arr)
-    eigenvalues = np.linalg.eigvals(matrix)
-    logdet = np.sum(np.log(np.abs(eigenvalues)))
-    return -S / 2 * (logdet + cp.trace(cp.dot(H, cp.linalg.pinv(matrix))))
+
+    try:
+        c, low = la.cho_factor(matrix, lower=True)
+
+        logdet = 2 * np.sum(np.log(np.diag(c)))
+
+        Y = la.cho_solve((c, low), X.T)
+
+        trace_val = np.sum(X.T * Y) / S
+
+    except la.LinAlgError:
+
+        eigenvalues = np.linalg.eigvals(matrix)
+        logdet = np.sum(np.log(np.abs(eigenvalues) + 1e-100))
+
+        trace_val = np.trace(np.dot(H, np.linalg.pinv(matrix)))
+
+    return -S / 2 * (logdet + trace_val)
 
 
 record_diff_rho = []
@@ -195,12 +218,9 @@ for t in tqdm(range(M)):
     record_diff_rho.append(np.sum(np.abs(real_rho-matrix))/(edge*edge))
 
     dist = multivariate_normal(mean=mean, cov=matrix, allow_singular=True)
-    for i in range(S):
-        log_prob = dist.logpdf(X[i])
-        if np.isinf(log_prob) and log_prob < 0:
-            waic_likehood_matrix[i, t] = -1e100
-        else:
-            waic_likehood_matrix[i, t] = log_prob
+    log_probs = dist.logpdf(X)
+    log_probs[np.isinf(log_probs) & (log_probs < 0)] = -1e100
+    waic_likehood_matrix[:, t] = log_probs
 
 print(waic_likehood_matrix)
 
@@ -370,11 +390,10 @@ print("Frobenius norm is ", frobenius_norm)
 plt.rcParams['figure.dpi'] = 150  
 plt.rcParams['figure.autolayout'] = True
 
-
 all_matrices = [matrix, diff_matrix, real_rho]
-vmin = min(np.min(m) for m in all_matrices)
-vmax = max(np.max(m) for m in all_matrices)
-
+max_abs = max(np.max(np.abs(m)) for m in all_matrices)
+vmin = -max_abs
+vmax = max_abs
 
 heatmap_kws = {
     'cmap': 'coolwarm',
@@ -389,7 +408,6 @@ heatmap_kws = {
     'cbar_kws': {'alpha': 1.0}
 }
 
-
 plt.figure(figsize=(10, 8))  
 sns.heatmap(matrix, **heatmap_kws)
 #plt.title('Matrix Heatmap')
@@ -399,7 +417,6 @@ plt.savefig(f"{result_dir}/matrix_heatmap.eps", format='eps', bbox_inches='tight
             pad_inches=0, transparent=False)
 plt.close()
 
-
 plt.figure(figsize=(10, 8))
 sns.heatmap(diff_matrix, **heatmap_kws)
 #plt.title('Difference Matrix')
@@ -408,7 +425,6 @@ plt.axis('off')
 plt.savefig(f"{result_dir}/diff_matrix.eps", format='eps', bbox_inches='tight',
             pad_inches=0, transparent=False)
 plt.close()
-
 
 plt.figure(figsize=(10, 8))
 sns.heatmap(real_rho, **heatmap_kws)
@@ -423,24 +439,28 @@ plt.close()
 #'-----------------------------WAIC_Calculate----------------------------------'
 
 lppd = 0
+start_idx = 1249
+end_idx = 0
 for i in range(S):
     temp_sum = np.longdouble(0)
     max_logp = -np.inf
     iteration = len(waic_likehood_matrix[i])
-    for j in range(iteration):
+    start_idx = 1249
+    end_idx = iteration
+    for j in range(1249, iteration):
         current_value = waic_likehood_matrix[i, j]
         if current_value > max_logp:
             max_logp = current_value
 
-    for j in range(iteration):
+    for j in range(1249, iteration):
         try:
             temp_sum += np.exp(np.longdouble(waic_likehood_matrix[i, j] - max_logp))
         except:
             print(np.longdouble(waic_likehood_matrix[i, j] - max_logp), np.exp(np.longdouble(waic_likehood_matrix[i, j] - max_logp)))
 
-    lppd += np.log(temp_sum) + max_logp + np.log(1/float(iteration))
+    lppd += np.log(temp_sum) + max_logp + np.log(1 / float(iteration-1249))
 
-variances = np.var(waic_likehood_matrix, axis=1, ddof=0)
+variances = np.var(waic_likehood_matrix[:, start_idx:end_idx], axis=1, ddof=1)
 pwaic2 = np.sum(variances)
 
 waic = -2*lppd + 2*pwaic2
@@ -448,16 +468,18 @@ waic = -2*lppd + 2*pwaic2
 log_waic = 0
 if waic > 0:
     log_waic = np.log(waic)
-    log_label = "log_waic"
+    print('log waic:', log_waic)
+    print('waic:', waic)
 else:
     log_waic = np.log(np.abs(waic))
-    log_label = "log_abs_waic"
+    print('waic:', waic)
+    print('log abs waic:', log_waic)
 
 #'-----------------------------------------------------------------------------'
 
 
 #------------------------------------BIC Calculate--------------------------------
-'''
+
 bic = 0
 log_bic = 0
 iter_round = 0
@@ -478,8 +500,103 @@ else:
     log_bic = np.log(np.abs(bic))
     print('log abs bic:', log_bic)
     print('bic:', bic)
-'''
+
 #------------------------------------BIC Calculate--------------------------------
+
+#------------------------------------Rhat Calcualte-------------------------------
+def calculate_split_rhat(chain, burn_in_fraction=0.38, param_type='continuous'):
+    chain = np.array(chain, dtype=np.float64)
+    N = len(chain)
+
+    start_idx = int(N * burn_in_fraction)
+    samples = chain[start_idx:]
+    n_samples = len(samples)
+
+    if n_samples < 2:
+        return np.nan
+
+    half = n_samples // 2
+    chain1 = samples[:half]
+    chain2 = samples[half:2 * half]
+    n = half
+
+    var1 = np.var(chain1, ddof=1)
+    var2 = np.var(chain2, ddof=1)
+    W = 0.5 * (var1 + var2)
+
+    mean1 = np.mean(chain1)
+    mean2 = np.mean(chain2)
+    grand_mean = 0.5 * (mean1 + mean2)
+    B = n * ((mean1 - grand_mean) ** 2 + (mean2 - grand_mean) ** 2)
+
+    var_plus = ((n - 1) / n) * W + (B / n)
+
+    epsilon = 1e-16
+
+    if W < epsilon:
+
+        if param_type == 'discrete':
+            return 1.0
+
+        else:
+            expected_min_variance = 1e-6
+            return np.sqrt((var_plus + expected_min_variance) / epsilon)
+
+    rhat = np.sqrt(var_plus / W)
+    return rhat
+
+rhat_communities = []
+rhat_rhos = []
+
+print("-" * 30)
+print("Calculating Split R-hat...")
+
+for i in range(1, G + 1):
+    if len(record_com[i]) > 0:
+        val = calculate_split_rhat(record_com[i], param_type='discrete')
+        if not np.isnan(val):
+            rhat_communities.append(val)
+
+active_classes = np.unique(community)
+for k in active_classes:
+    if k == 0: continue
+    if len(record_rho[k]) > 50:
+        val = calculate_split_rhat(record_rho[k], param_type='continuous')
+
+        if not np.isnan(val):
+            rhat_rhos.append(val)
+            if val > 10:
+                print(f"  Warning: Rho class {k} appears stuck (R-hat = {val:.2f})")
+
+rhat_communities = np.array(rhat_communities)
+rhat_rhos = np.array(rhat_rhos)
+all_rhats = np.concatenate([rhat_communities, rhat_rhos])
+
+print(f"R-hat Diagnostics (Exact Calculation):")
+
+if len(rhat_communities) > 0:
+    print(f"Community Parameters:")
+    print(f"  Mean: {np.mean(rhat_communities):.4f}")
+    print(f"  Std : {np.std(rhat_communities):.10f}")
+    print(f"  Max : {np.max(rhat_communities):.4f}")
+
+if len(rhat_rhos) > 0:
+    print(f"Rho Parameters:")
+    print(f"  Mean: {np.mean(rhat_rhos):.4f}")
+    print(f"  Std : {np.std(rhat_rhos):.10f}")
+    print(f"  Max : {np.max(rhat_rhos):.4f}")
+
+if len(all_rhats) > 0:
+    print(f"Overall Summary:")
+    print(f"  Mean: {np.mean(all_rhats):.4f}")
+    print(f"  Std : {np.std(all_rhats):.10f}")
+
+#------------------------------------Rhat-End-------------------------------------
+
+#--------------------------------------ARI scores---------------------------------
+ari_score = adjusted_rand_score(real_class[1:], community[1:])
+print("ARI scores: ", ari_score)
+#---------------------------------------------------------------------------------
 
 
 record_com = np.array(record_com, dtype=object)
@@ -492,4 +609,4 @@ rho = np.array(rho)
 
 np.savez(f"{result_dir}/result_data.npz", record_com=record_com, record_rho=record_rho, record_diff_rho=record_diff_rho,
          accept_rho_num=accept_rho_num, waic_likehood_matrix=waic_likehood_matrix, matrix=matrix,
-         diff_matrix=diff_matrix, real_rho=real_rho, community=community, rho=rho, waic=waic, log_waic=log_waic)
+         diff_matrix=diff_matrix, real_rho=real_rho, community=community, rho=rho, bic=bic, log_bic=log_bic)
